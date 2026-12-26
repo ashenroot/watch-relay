@@ -2934,6 +2934,69 @@ async def handle_repeaters(request: web.Request) -> web.Response:
     return web.json_response(REPEATER_CACHE.query(lat, lon, radius_km, service, count))
 
 
+# --------------------------------------------------------------------------
+# NOAA Weather Radio transmitter status. NWS publishes one script of parallel
+# arrays with a row per (county, transmitter); it is reduced to one record per
+# callsign. The page works out distances itself.
+WXRADIO_ENABLED = os.environ.get("WXRADIO_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+WXRADIO_URL = os.environ.get("WXRADIO_URL", "https://www.weather.gov/source/nwr/JS/CCL.js")
+_WXRADIO_FIELD = re.compile(r'\b([A-Z]+)\[(\d+)\]\s*=\s*"([^"]*)"')
+WXRADIO: dict[str, Any] = {"stations": [], "fetched": None, "source_modified": None, "last_error": None}
+
+
+def wxradio_parse(text: str) -> list[dict[str, Any]]:
+    rows: dict[str, dict[str, str]] = {}
+    for name, index, value in _WXRADIO_FIELD.findall(text):
+        rows.setdefault(index, {})[name] = value.strip()
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows.values():
+        call = r.get("CALLSIGN", "").upper()
+        try:
+            lat, lon, freq = float(r["LAT"]), float(r["LON"]), float(r["FREQ"])
+        except (KeyError, ValueError):
+            continue
+        if not call:
+            continue
+        out[call] = {
+            "callsign": call, "freq": freq, "lat": lat, "lon": lon,
+            "name": r.get("SITENAME", ""), "state": r.get("SITESTATE", ""),
+            "wfo": r.get("WFO", "").split("|")[0], "status": r.get("STATUS", "").upper(),
+        }
+    return sorted(out.values(), key=lambda x: x["callsign"])
+
+
+async def wxradio_fetch(session: ClientSession) -> None:
+    try:
+        async with session.get(
+            WXRADIO_URL, headers={"User-Agent": REPEATER_SWEEP_USER_AGENT},
+            timeout=ClientTimeout(total=90),
+        ) as resp:
+            resp.raise_for_status()
+            text = await resp.text(errors="replace")
+            modified = resp.headers.get("Last-Modified")
+        stations = wxradio_parse(text)
+        previous = len(WXRADIO["stations"])
+        if not stations or len(stations) < previous * 0.5:
+            raise ValueError(f"only {len(stations)} station(s), previous fetch had {previous}")
+        WXRADIO.update(stations=stations, fetched=iso(time.time()), source_modified=modified, last_error=None)
+        log.info("weather radio: %d transmitter(s)", len(stations))
+    except Exception as exc:  # noqa: BLE001 — keep serving the last good list
+        WXRADIO["last_error"] = str(exc) or type(exc).__name__
+        log.warning("weather radio: fetch failed: %s", exc)
+
+
+async def wxradio_loop(session: ClientSession) -> None:
+    while True:
+        await wxradio_fetch(session)
+        await asyncio.sleep(3600 if WXRADIO["last_error"] is None else 600)
+
+
+async def handle_wxradio(request: web.Request) -> web.Response:
+    if not WXRADIO["stations"]:
+        return web.json_response(dict(WXRADIO, error="no data yet" if WXRADIO_ENABLED else "disabled"), status=503)
+    return web.json_response(WXRADIO)
+
+
 async def handle_health(request: web.Request) -> web.Response:
     with FILTER_STATE.lock:
         lat, lon = FILTER_STATE.center
@@ -2960,6 +3023,9 @@ async def handle_health(request: web.Request) -> web.Response:
         "hearham_count": len(HEARHAM_CACHE.snapshot()[0]),
         "hearham_generated": HEARHAM_CACHE.snapshot()[1],
         "hearham_last_error": HEARHAM_CACHE.snapshot()[2],
+        "wxradio_count": len(WXRADIO["stations"]),
+        "wxradio_fetched": WXRADIO["fetched"],
+        "wxradio_last_error": WXRADIO["last_error"],
         "repeater_cache_generated": rep_generated,
         "repeater_cache_age_hours": round(rep_age_hours, 1) if rep_age_hours is not None else None,
         "repeater_cache_stale": (rep_age_hours is not None and rep_age_hours > REPEATER_MAX_AGE_HOURS) or rep_generated is None,
@@ -2983,6 +3049,8 @@ async def on_startup(app: web.Application) -> None:
     app["netlogger_task"] = asyncio.create_task(netlogger_poll_loop(app["session"]))
     app["repeater_task"] = asyncio.create_task(repeater_sweep_loop())
     app["hearham_task"] = asyncio.create_task(hearham_loop(app["session"]))
+    if WXRADIO_ENABLED:
+        app["wxradio_task"] = asyncio.create_task(wxradio_loop(app["session"]))
     if GRIDWATCH_ENABLED:
         app["kev_task"] = asyncio.create_task(kev_poll_loop(app["session"]))
         app["doe_task"] = asyncio.create_task(doe_poll_loop(app["session"]))
@@ -2996,7 +3064,7 @@ async def on_startup(app: web.Application) -> None:
 async def on_cleanup(app: web.Application) -> None:
     app["netlogger_task"].cancel()
     app["repeater_task"].cancel()
-    for k in ("hearham_task", "kev_task", "doe_task", "nerc_task", "isoalerts_task",
+    for k in ("wxradio_task", "hearham_task", "kev_task", "doe_task", "nerc_task", "isoalerts_task",
               "miso_task", "briefmail_task"):
         if k in app:
             app[k].cancel()
@@ -3017,6 +3085,7 @@ def build_app() -> web.Application:
         web.get("/briefmail.json", handle_briefmail),
         web.get("/isoalerts.json", handle_isoalerts),
         web.get("/miso.json", handle_miso),
+        web.get("/weatherradio.json", handle_wxradio),
         web.get("/health", handle_health),
     ])
     app.on_startup.append(on_startup)
