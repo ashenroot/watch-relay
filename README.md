@@ -33,7 +33,7 @@ git pull && sudo ./upgrade.sh
 |---|---|---|
 | `/aprs.json` | APRS-IS stations near a grid square | Raw TCP on port 14580, not HTTP at all |
 | `/netlogger.json` | Active amateur radio nets | No CORS header; also rate-limited to 1 call/min |
-| `/repeaters.json` | Analog repeaters near a point | Upstream answers "near this point" only, so the relay sweeps and caches |
+| `/repeaters.json` | Analog repeaters near a point | Feedline Labs (swept and cached) merged with the HearHam directory (`HEARHAM_ENABLED`) |
 | `/kev.json` | CISA KEV split into OT and perimeter tiers, EPSS joined on | No CORS header; also saves the browser four extra round trips |
 | `/doe202c.json` | DOE Federal Power Act 202(c) orders, parsed and classified | No CORS header; HTML needs parsing server-side |
 | `/nerc.json` | NERC alerts and reliability assessments | Index pages are JavaScript-rendered and empty to a plain fetch |

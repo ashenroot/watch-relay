@@ -70,6 +70,7 @@ apply_env_defaults() {
   ensure_env_default NETLOGGER_POLL_SECONDS 60 "NetLogger poll interval (60 is a floor in code)"
   ensure_env_default REPEATER_DEFAULT_RADIUS_KM 160 "Analog repeater search radius, km"
   ensure_env_default REPEATER_SWEEP_INTERVAL_HOURS 24 "How often the repeater sweep refreshes"
+  ensure_env_default HEARHAM_ENABLED true "Merge the HearHam repeater directory into /repeaters.json"
 
   ensure_env_default GRIDWATCH_ENABLED true \
     "Serve the Grid Watch feeds — KEV, DOE 202(c), NERC"
