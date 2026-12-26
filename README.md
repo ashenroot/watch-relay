@@ -150,3 +150,7 @@ radio feeds. They are deliberately unchanged: an existing install is
 recognised by exactly those paths, and renaming them would orphan every relay
 already deployed. The project outgrew its name. That is cheaper to explain
 than to fix.
+
+## Weather radio status
+
+`/weatherradio.json` lists NOAA Weather Radio transmitters with position, frequency and status, refreshed hourly from the NWS county coverage file. `WXRADIO_ENABLED=false` turns it off.
