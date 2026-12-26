@@ -79,6 +79,8 @@ apply_env_defaults() {
 
   ensure_env_default ISOALERTS_ENABLED true "Poll ISO/RTO operational alerts"
   ensure_env_default ISOALERTS_POLL_MINUTES 10 "How often ISO alerts are refreshed"
+  ensure_env_default MISO_ENABLED true "Poll MISO reserve margin and outages"
+  ensure_env_default MISO_POLL_MINUTES 10 "How often the MISO readings are refreshed"
   ensure_env_default PJM_API_KEY "" \
     "PJM Data Miner 2 key — free for non-members; see relay.env.example for how"
   ensure_env_default PJM_API_KEY_HEADER "Ocp-Apim-Subscription-Key" \

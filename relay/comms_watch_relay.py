@@ -1737,9 +1737,9 @@ async def iso_isone(session: ClientSession) -> dict[str, Any]:
 # one of them is true.
 ISO_NO_FEED = [
     {"iso": "MISO", "name": "MISO",
-     "reason": "the MISO RTWD DataBroker answers but returns {\"error\": \"no data\"} "
-               "for every messageType tried, and misoenergy.org 403s, so the current "
-               "API index cannot be read"},
+     "reason": "MISO's public API has no notification or emergency endpoint, "
+               "so declarations are not read; reserve margin and outages "
+               "are shown separately"},
     {"iso": "SWPP", "name": "SPP",
      "reason": "SPP's grid-conditions page is a Tableau embed with no JSON behind it"},
     {"iso": "SOCO", "name": "Southern Company / SERC",
@@ -1800,6 +1800,85 @@ async def handle_isoalerts(request: web.Request) -> web.Response:
             dict(env, error="ISO alerts have not been fetched successfully yet"),
             status=503)
     return web.json_response(dict(env, **ISO_STATE.payload))
+
+
+# -- MISO readings (not alerts) ----------------------------------------------
+# MISO's keyless public API carries no notification or emergency endpoint, so
+# nothing here is a declaration. These are readings: forecast reserve margin by
+# region, and generation outages by day.
+MISO_ENABLED = _env_bool("MISO_ENABLED", True)
+MISO_API_BASE = "https://public-api.misoenergy.org/api"
+MISO_POLL_SECONDS = max(300, int(_env_float("MISO_POLL_MINUTES", 10.0) * 60))
+MISO_MARGIN_STATE = FeedState("miso_margin")
+MISO_OUTAGE_STATE = FeedState("miso_outages")
+
+
+def parse_miso_margin(rows: Any) -> dict[str, Any]:
+    """Lowest forecast reserve margin per region. A row without a number is
+    skipped, never read as zero."""
+    regions: dict[str, list] = {}
+    for r in rows if isinstance(rows, list) else []:
+        name, at = r.get("region"), r.get("intervalEndEst")
+        mw = r.get("reserveMargin")
+        if not name or not at or not isinstance(mw, (int, float)):
+            continue
+        regions.setdefault(name, []).append((at, mw, r.get("loadForecast")))
+    if not regions:
+        raise ValueError("no usable reserve margin rows")
+    out = []
+    for name, pts in regions.items():
+        pts.sort(key=lambda p: p[0])
+        low = min(pts, key=lambda p: p[1])
+        out.append({"region": name, "next_at": pts[0][0], "next_mw": pts[0][1],
+                    "min_at": low[0], "min_mw": low[1],
+                    "load_at_min_mw": low[2], "last_at": pts[-1][0]})
+    order = {"System": 0, "NorthCentral": 1, "South": 2}
+    out.sort(key=lambda x: order.get(x["region"], 9))
+    return {"regions": out}
+
+
+def parse_miso_outages(doc: Any) -> dict[str, Any]:
+    days = []
+    for d in (doc or {}).get("Days") or []:
+        raw = str(d.get("OutageDate") or "")[:10]
+        if not raw:
+            continue
+        days.append({"date": raw, "planned_mw": d.get("Planned"),
+                     "unplanned_mw": d.get("Unplanned"),
+                     "forced_mw": d.get("Forced"), "derated_mw": d.get("Derated")})
+    if not days:
+        raise ValueError("no outage days in the response")
+    return {"days": days}
+
+
+async def miso_poll_loop(session: ClientSession) -> None:
+    if not GRIDWATCH_ENABLED or not MISO_ENABLED:
+        return
+    feeds = (
+        (MISO_MARGIN_STATE, "CsatRealTimeReserveMargin", parse_miso_margin),
+        (MISO_OUTAGE_STATE,
+         "GenerationOutages/GetGenerationOutagesPlusMinusFiveDays",
+         parse_miso_outages),
+    )
+    while True:
+        for state, path, parse in feeds:
+            try:
+                raw = await _get(session, "%s/%s" % (MISO_API_BASE, path), as_json=True)
+                state.set(parse(raw))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                state.fail("%s: %s" % (type(e).__name__, e))
+                log.warning("%s poll failed: %s", state.name, e)
+        await asyncio.sleep(MISO_POLL_SECONDS)
+
+
+async def handle_miso(request: web.Request) -> web.Response:
+    body: dict[str, Any] = {"enabled": MISO_ENABLED and GRIDWATCH_ENABLED}
+    for key, state in (("margin", MISO_MARGIN_STATE), ("outages", MISO_OUTAGE_STATE)):
+        body[key] = dict(state.envelope(), **(state.payload or {}))
+    have = MISO_MARGIN_STATE.payload is not None or MISO_OUTAGE_STATE.payload is not None
+    return web.json_response(body, status=200 if have else 503)
 
 
 # ---- reading the daily brief out of a mailbox -----------------------------
@@ -2699,6 +2778,8 @@ async def handle_health(request: web.Request) -> web.Response:
         "doe202c": DOE_STATE.envelope(),
         "nerc": NERC_STATE.envelope(),
         "isoalerts": ISO_STATE.envelope(),
+        "miso_margin": MISO_MARGIN_STATE.envelope(),
+        "miso_outages": MISO_OUTAGE_STATE.envelope(),
         "digest_write_enabled": bool(DIGEST_TOKEN),
         "digests_stored": len(digest_read(DIGEST_MAX)),
         "briefmail": briefmail_status(),
@@ -2715,6 +2796,7 @@ async def on_startup(app: web.Application) -> None:
         app["doe_task"] = asyncio.create_task(doe_poll_loop(app["session"]))
         app["nerc_task"] = asyncio.create_task(nerc_poll_loop(app["session"]))
         app["isoalerts_task"] = asyncio.create_task(isoalerts_poll_loop(app["session"]))
+        app["miso_task"] = asyncio.create_task(miso_poll_loop(app["session"]))
     if BRIEFMAIL_ENABLED:
         app["briefmail_task"] = asyncio.create_task(briefmail_poll_loop())
 
@@ -2723,7 +2805,7 @@ async def on_cleanup(app: web.Application) -> None:
     app["netlogger_task"].cancel()
     app["repeater_task"].cancel()
     for k in ("kev_task", "doe_task", "nerc_task", "isoalerts_task",
-              "briefmail_task"):
+              "miso_task", "briefmail_task"):
         if k in app:
             app[k].cancel()
     await app["session"].close()
@@ -2742,6 +2824,7 @@ def build_app() -> web.Application:
         web.post("/digest.json", handle_digest_post),
         web.get("/briefmail.json", handle_briefmail),
         web.get("/isoalerts.json", handle_isoalerts),
+        web.get("/miso.json", handle_miso),
         web.get("/health", handle_health),
     ])
     app.on_startup.append(on_startup)
