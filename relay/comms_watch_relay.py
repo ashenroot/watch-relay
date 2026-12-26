@@ -229,6 +229,17 @@ REPEATER_DEFAULT_COUNT = _env_int("REPEATER_DEFAULT_COUNT", 300)
 # old rows as if they were current.
 REPEATER_MAX_AGE_HOURS = _env_float("REPEATER_MAX_AGE_HOURS", 48.0)
 
+# ---- HearHam: second repeater directory ----------------------------------
+# One keyless download of the whole directory, held apart from the Feedline
+# sweep so that either source can fail without emptying the other.
+HEARHAM_ENABLED = _env_bool("HEARHAM_ENABLED", True)
+HEARHAM_URL = os.environ.get("HEARHAM_URL", "https://hearham.com/api/repeaters/v1")
+HEARHAM_CACHE_FILE = os.environ.get("HEARHAM_CACHE_FILE") or str(
+    Path(REPEATER_CACHE_FILE).with_name("hearham_cache.json"))
+HEARHAM_REFRESH_HOURS = max(6.0, _env_float("HEARHAM_REFRESH_HOURS", 24.0))
+# Same callsign and output frequency this close together is one repeater.
+REPEATER_DEDUPE_KM = 50.0
+
 # ---- Repeater cache: sweep side ------------------------------------------
 FEEDLINE_BASE = os.environ.get("FEEDLINE_BASE", "https://app.feedlinelabs.com").rstrip("/")
 FEEDLINE_ENDPOINT = "/api/radio/repeaters-verbose/{lat}/{lon}"
@@ -736,6 +747,171 @@ async def _fetch_repeater_point(
                 await asyncio.sleep(1.0)
 
 
+def hearham_normalise(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """HearHam gives frequency and signed offset in Hz and the access tone as
+    a string. Anything without a position, a frequency, or marked not
+    operational is dropped."""
+    try:
+        rid = raw["id"]
+        lat, lon = float(raw["latitude"]), float(raw["longitude"])
+        freq = float(raw["frequency"]) / 1e6
+        offset = float(raw.get("offset") or 0) / 1e6
+    except (KeyError, TypeError, ValueError):
+        return None
+    if freq <= 0 or (lat == 0 and lon == 0) or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    if raw.get("operational") in (0, "0", False):
+        return None
+
+    def _tone(v: Any) -> float | None:
+        try:
+            t = float(v)
+        except (TypeError, ValueError):
+            return None
+        return t if 60.0 <= t <= 260.0 else None
+
+    tx = _tone(raw.get("encode"))
+    return {
+        "id": f"hh-{rid}",
+        "source": "hearham",
+        "callsign": (raw.get("callsign") or "").strip().upper() or None,
+        "service": "GMRS" if 462.5 <= freq <= 462.75 else "Ham",
+        "mode": raw.get("mode") or None,
+        "city": raw.get("city") or None,
+        "state": None,
+        "freq_out": round(freq, 4),
+        "freq_in": round(freq + offset, 4),
+        "offset_mhz": round(abs(offset), 4) if offset else None,
+        "offset_sign": ("+" if offset > 0 else "-") if offset else None,
+        "tone_mode": "Tone" if tx is not None else None,
+        "tone_tx": tx,
+        "tone_rx": _tone(raw.get("decode")),
+        "lat": lat,
+        "lon": lon,
+        "updated": None,
+    }
+
+
+class HearHamCache:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.records: list[dict[str, Any]] = []
+        self.generated: str | None = None
+        self.last_error: str | None = None
+
+    def load_from_disk(self) -> None:
+        p = Path(HEARHAM_CACHE_FILE)
+        if not p.is_file():
+            return
+        try:
+            payload = json.loads(p.read_text())
+            records = list(payload.get("repeaters", []))
+        except Exception as exc:  # noqa: BLE001 — a corrupt file must not crash startup
+            log.warning("hearham: could not read %s: %s", p, exc)
+            return
+        with self.lock:
+            self.records = records
+            self.generated = payload.get("generated")
+
+    def apply(self, records: list[dict[str, Any]]) -> None:
+        generated = iso(time.time())
+        with self.lock:
+            self.records = records
+            self.generated = generated
+            self.last_error = None
+        p = Path(HEARHAM_CACHE_FILE)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        try:
+            tmp.write_text(json.dumps({"generated": generated, "repeaters": records}))
+            os.replace(tmp, p)
+        except OSError as exc:
+            log.warning("hearham: could not save %s: %s", p, exc)
+
+    def fail(self, reason: str) -> None:
+        with self.lock:
+            self.last_error = reason
+
+    def snapshot(self) -> tuple[list[dict[str, Any]], str | None, str | None]:
+        with self.lock:
+            return self.records, self.generated, self.last_error
+
+
+HEARHAM_CACHE = HearHamCache()
+
+
+async def hearham_fetch(session: ClientSession) -> None:
+    try:
+        async with session.get(
+            HEARHAM_URL, headers={"User-Agent": REPEATER_SWEEP_USER_AGENT},
+            timeout=ClientTimeout(total=120),
+        ) as resp:
+            resp.raise_for_status()
+            body = await resp.json(content_type=None)
+        if not isinstance(body, list):
+            raise ValueError(f"unexpected response shape ({type(body).__name__})")
+        records = [n for n in (hearham_normalise(r) for r in body if isinstance(r, dict)) if n]
+        # A truncated or emptied download must not replace a good cache.
+        previous = len(HEARHAM_CACHE.snapshot()[0])
+        if not records or len(records) < previous * 0.5:
+            raise ValueError(f"only {len(records)} usable record(s), previous cache had {previous}")
+        HEARHAM_CACHE.apply(records)
+        log.info("hearham: %d repeater(s) cached", len(records))
+    except Exception as exc:  # noqa: BLE001 — keep serving the old cache
+        HEARHAM_CACHE.fail(str(exc) or type(exc).__name__)
+        log.warning("hearham: fetch failed: %s", exc)
+
+
+async def hearham_loop(session: ClientSession) -> None:
+    if not (REPEATERS_ENABLED and HEARHAM_ENABLED):
+        return
+    HEARHAM_CACHE.load_from_disk()
+    while True:
+        await hearham_fetch(session)
+        ok = HEARHAM_CACHE.snapshot()[2] is None
+        await asyncio.sleep(HEARHAM_REFRESH_HOURS * 3600 if ok else 3600)
+
+
+def merge_repeaters(
+    primary: list[dict[str, Any]], extra: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Add `extra` rows to `primary`. A match on callsign, output frequency
+    (to the kHz) and proximity keeps the primary row, fills any tone it
+    lacks, and records both sources."""
+    out = [dict(r) for r in primary]
+    index: dict[tuple[str, int], list[dict[str, Any]]] = {}
+
+    def _key(r: dict[str, Any]) -> tuple[str, int] | None:
+        try:
+            freq = int(round(float(r.get("freq_out")) * 1000))
+        except (TypeError, ValueError):
+            return None
+        call = str(r.get("callsign") or "").strip().upper()
+        return (call, freq) if call else None
+
+    for r in out:
+        k = _key(r)
+        if k:
+            index.setdefault(k, []).append(r)
+    for r in extra:
+        k = _key(r)
+        match = next(
+            (m for m in index.get(k, [])
+             if haversine_km(m["lat"], m["lon"], r["lat"], r["lon"]) <= REPEATER_DEDUPE_KM),
+            None,
+        ) if k else None
+        if match is None:
+            row = dict(r)
+            out.append(row)
+            if k:
+                index.setdefault(k, []).append(row)
+            continue
+        if match.get("tone_tx") is None and r.get("tone_tx") is not None:
+            match["tone_tx"], match["tone_mode"] = r["tone_tx"], r.get("tone_mode")
+        if r["source"] not in str(match.get("source")).split("+"):
+            match["source"] = f"{match.get('source')}+{r['source']}"
+    return out
+
+
 class RepeaterCache:
     """Holds the merged repeater set in memory — the only copy the HTTP
     handler ever reads from. The on-disk file exists purely so a restart has
@@ -808,21 +984,33 @@ class RepeaterCache:
         with self.lock:
             records = list(self.records.values())
             generated = self.generated
+        hh_records, hh_generated, _ = HEARHAM_CACHE.snapshot() if HEARHAM_ENABLED else ([], None, None)
+
+        def _within(rs):
+            return [r for r in rs if haversine_km(lat, lon, r["lat"], r["lon"]) <= radius_km]
+
         rows = []
-        for r in records:
+        # Deduplicate only what is in range: it is a few hundred rows, not 40,000.
+        for r in merge_repeaters(_within(records), _within(hh_records)):
             if service and str(r.get("service") or "").lower() != service.lower():
                 continue
             km = haversine_km(lat, lon, r["lat"], r["lon"])
-            if km > radius_km:
-                continue
             rows.append({**r, "distance_km": round(km, 1)})
         rows.sort(key=lambda r: r["distance_km"])
         rows = rows[:count]
+        labels = []
+        if records:
+            labels.append(self.source_label or "Feedline Labs")
+        if hh_records:
+            labels.append("HearHam, hearham.com")
+        # Age follows the Feedline sweep once there is one; before that, HearHam.
+        generated = generated or hh_generated
         generated_ts = _parse_iso(generated)
         age_hours = (time.time() - generated_ts) / 3600.0 if generated_ts else None
         return {
             "generated": generated,
-            "source": self.source_label,
+            "source": " + ".join(labels) or None,
+            "sources": {"feedline": bool(records), "hearham": bool(hh_records)},
             "age_hours": round(age_hours, 1) if age_hours is not None else None,
             "stale": (age_hours is not None and age_hours > REPEATER_MAX_AGE_HOURS) or generated is None,
             "center": {"lat": lat, "lon": lon},
@@ -2769,6 +2957,9 @@ async def handle_health(request: web.Request) -> web.Response:
         "netlogger_nets": len(NETLOGGER_STATE.nets),
         "netlogger_last_poll": NETLOGGER_STATE.generated,
         "repeater_count": rep_count,
+        "hearham_count": len(HEARHAM_CACHE.snapshot()[0]),
+        "hearham_generated": HEARHAM_CACHE.snapshot()[1],
+        "hearham_last_error": HEARHAM_CACHE.snapshot()[2],
         "repeater_cache_generated": rep_generated,
         "repeater_cache_age_hours": round(rep_age_hours, 1) if rep_age_hours is not None else None,
         "repeater_cache_stale": (rep_age_hours is not None and rep_age_hours > REPEATER_MAX_AGE_HOURS) or rep_generated is None,
@@ -2791,6 +2982,7 @@ async def on_startup(app: web.Application) -> None:
     app["session"] = ClientSession()
     app["netlogger_task"] = asyncio.create_task(netlogger_poll_loop(app["session"]))
     app["repeater_task"] = asyncio.create_task(repeater_sweep_loop())
+    app["hearham_task"] = asyncio.create_task(hearham_loop(app["session"]))
     if GRIDWATCH_ENABLED:
         app["kev_task"] = asyncio.create_task(kev_poll_loop(app["session"]))
         app["doe_task"] = asyncio.create_task(doe_poll_loop(app["session"]))
@@ -2804,7 +2996,7 @@ async def on_startup(app: web.Application) -> None:
 async def on_cleanup(app: web.Application) -> None:
     app["netlogger_task"].cancel()
     app["repeater_task"].cancel()
-    for k in ("kev_task", "doe_task", "nerc_task", "isoalerts_task",
+    for k in ("hearham_task", "kev_task", "doe_task", "nerc_task", "isoalerts_task",
               "miso_task", "briefmail_task"):
         if k in app:
             app[k].cancel()
