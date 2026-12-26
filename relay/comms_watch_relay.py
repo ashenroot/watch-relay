@@ -1723,7 +1723,7 @@ async def iso_isone(session: ClientSession) -> dict[str, Any]:
     import base64
     tok = base64.b64encode(
         ("%s:%s" % (ISONE_API_USER, ISONE_API_PASSWORD)).encode()).decode()
-    raw = await _iso_get_bytes(session, "%s/current/system/load.json" % ISONE_API_BASE,
+    raw = await _iso_get_bytes(session, "%s/fiveminutesystemload/current.json" % ISONE_API_BASE,
                                {"Authorization": "Basic " + tok})
     json.loads(raw)
     return {"iso": "ISNE", "name": "ISO-NE", "ok": True,
